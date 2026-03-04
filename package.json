@@ -1,0 +1,14 @@
+{
+  "name": "rahab-whatsapp",
+  "version": "1.0.0",
+  "description": "Amina - Eagle Lights WhatsApp Customer Service via ManyChat",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.39.0",
+    "express": "^4.18.2"
+  }
+}
+
