@@ -8,6 +8,52 @@ const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 const MANYCHAT_TOKEN = process.env.MANYCHAT_API_KEY;
 const PORT = process.env.PORT || 3000;
 
+// Local OpenClaw fallback config
+const LOCAL_GATEWAY_URL = process.env.LOCAL_GATEWAY_URL || "http://127.0.0.1:18822";
+const LOCAL_GATEWAY_TOKEN = process.env.LOCAL_GATEWAY_TOKEN || "rahab-gateway-token-2026";
+
+// Unified chat function: tries Anthropic first, falls back to local OpenClaw gateway
+async function chat(systemPrompt, messages, maxTokens = 300) {
+  // Attempt 1: Direct Anthropic API
+  try {
+    const response = await anthropic.messages.create({
+      model: "claude-sonnet-4-20250514",
+      max_tokens: maxTokens,
+      system: systemPrompt,
+      messages: messages.map(m => ({ role: m.role, content: m.content })),
+    });
+    return response.content[0].text;
+  } catch (err) {
+    console.warn(`Anthropic API failed (${err.message}), trying local gateway...`);
+  }
+
+  // Attempt 2: Local OpenClaw gateway (OpenAI-compatible endpoint)
+  try {
+    const openaiMessages = [
+      { role: "system", content: systemPrompt },
+      ...messages.map(m => ({ role: m.role, content: m.content })),
+    ];
+    const res = await fetch(`${LOCAL_GATEWAY_URL}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${LOCAL_GATEWAY_TOKEN}`,
+      },
+      body: JSON.stringify({
+        model: "anthropic/claude-sonnet-4-20250514",
+        messages: openaiMessages,
+        max_tokens: maxTokens,
+      }),
+    });
+    if (!res.ok) throw new Error(`Gateway returned ${res.status}`);
+    const data = await res.json();
+    return data.choices[0].message.content;
+  } catch (err2) {
+    console.error(`Local gateway also failed (${err2.message})`);
+    throw err2;
+  }
+}
+
 // In-memory conversation store (keyed by subscriber_id, TTL 30 min)
 const conversations = new Map();
 const CONV_TTL = 30 * 60 * 1000;
@@ -112,15 +158,8 @@ app.post("/webhook", async (req, res) => {
     const history = getConversation(subscriber_id);
     const messages = [...history, { role: "user", content: context ? `[Context: ${context.trim()}]\n${last_input_text}` : last_input_text }];
 
-    // Call Anthropic
-    const response = await anthropic.messages.create({
-      model: "claude-3-haiku-20240307",
-      max_tokens: 300,
-      system: SYSTEM_PROMPT,
-      messages: messages.map(m => ({ role: m.role, content: m.content })),
-    });
-
-    const reply = response.content[0].text;
+    // Call AI (Anthropic → local gateway fallback)
+    const reply = await chat(SYSTEM_PROMPT, messages);
 
     // Save conversation
     messages.push({ role: "assistant", content: reply });
@@ -159,14 +198,7 @@ app.post("/manychat", async (req, res) => {
     const userMsg = firstName ? `[Customer: ${firstName}] ${message}` : message;
     const messages = [...history, { role: "user", content: userMsg }];
 
-    const response = await anthropic.messages.create({
-      model: "claude-3-haiku-20240307",
-      max_tokens: 300,
-      system: SYSTEM_PROMPT,
-      messages: messages.map(m => ({ role: m.role, content: m.content })),
-    });
-
-    const reply = response.content[0].text;
+    const reply = await chat(SYSTEM_PROMPT, messages);
     messages.push({ role: "assistant", content: reply });
     saveConversation(subscriberId, messages);
 
@@ -216,8 +248,53 @@ function extractSubscriberData(body) {
   };
 }
 
-app.listen(PORT, () => {
+// ============ TELEGRAM BOT (Webhook mode) ============
+const TELEGRAM_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
+const RAILWAY_PUBLIC_DOMAIN = process.env.RAILWAY_PUBLIC_DOMAIN;
+
+async function sendTelegramMessage(chatId, text) {
+  const url = `https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage`;
+  await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ chat_id: chatId, text }) });
+}
+
+// Telegram webhook endpoint
+app.post("/telegram-webhook", async (req, res) => {
+  res.sendStatus(200);
+  try {
+    const msg = req.body?.message;
+    if (!msg?.text) return;
+
+    const chatId = msg.chat.id;
+    const text = msg.text;
+    const subId = `tg_${chatId}`;
+    const firstName = msg.from?.first_name || "";
+
+    const history = getConversation(subId);
+    const userMsg = firstName ? `[Customer: ${firstName}] ${text}` : text;
+    const messages = [...history, { role: "user", content: userMsg }];
+
+    const reply = await chat(SYSTEM_PROMPT, messages);
+    messages.push({ role: "assistant", content: reply });
+    saveConversation(subId, messages);
+
+    await sendTelegramMessage(chatId, reply);
+  } catch (err) {
+    console.error("Telegram webhook error:", err.message);
+    const chatId = req.body?.message?.chat?.id;
+    if (chatId) await sendTelegramMessage(chatId, "Sorry, I'm having a moment! 😅 Please try again shortly.").catch(() => {});
+  }
+});
+
+app.listen(PORT, async () => {
   console.log(`Diamond Rimz WhatsApp CS running on port ${PORT}`);
+  if (TELEGRAM_TOKEN && RAILWAY_PUBLIC_DOMAIN) {
+    const webhookUrl = `https://${RAILWAY_PUBLIC_DOMAIN}/telegram-webhook`;
+    const res = await fetch(`https://api.telegram.org/bot${TELEGRAM_TOKEN}/setWebhook?url=${encodeURIComponent(webhookUrl)}`);
+    const data = await res.json();
+    console.log(`Telegram webhook set: ${data.ok ? "✅" : "❌"} ${data.description || ""}`);
+  } else {
+    console.log("Telegram disabled (missing TELEGRAM_BOT_TOKEN or RAILWAY_PUBLIC_DOMAIN)");
+  }
 });
 
 
